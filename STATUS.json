@@ -1,0 +1,34 @@
+{
+  "project": "NOVA VPN Telegram Mini App",
+  "release_date": "2026-11-29",
+  "implemented": [
+    "Telegram Mini App dashboard and Telegram initData authentication",
+    "Telegram Stars invoices and idempotent payment ledger",
+    "Referral reward after the invited user's first confirmed purchase",
+    "Remnawave user provisioning, renewal and suspension",
+    "Happ subscription import and locally generated QR codes",
+    "Durable provisioning jobs and refund review workflow",
+    "Rate limits, bounded requests and secure subscription gateway",
+    "Local demo, static UI preview and Docker deployment configuration"
+  ],
+  "verification": {
+    "automated_tests": { "passed": 63, "failed": 0 },
+    "typescript_check": "passed",
+    "production_build": "passed",
+    "static_preview_build": "passed",
+    "production_dependency_audit": { "reported_vulnerabilities": 0, "checked_on": "2026-11-28" },
+    "docker_compose_syntax": "passed",
+    "docker_image_runtime": "not_verified",
+    "browser_visual_qa": "not_verified",
+    "live_telegram_payment": "not_verified",
+    "live_vpn_tunnel": "not_verified"
+  },
+  "deployment_requirements": [
+    "VPS with Remnawave panel and an active VPN node",
+    "HTTPS application domain and subscription domain",
+    "New Telegram bot token and Main Mini App configuration",
+    "Private deployment environment settings from .env.example",
+    "End-to-end tests with Happ and Telegram Stars before enabling sales"
+  ],
+  "preview": "Static preview demonstrates the interface; it does not provide a VPN tunnel or process real payments."
+}

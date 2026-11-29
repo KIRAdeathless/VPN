@@ -1,0 +1,16 @@
+node_modules/
+dist/
+out/
+.env*
+!.env.example
+data/
+*.sqlite*
+*.db
+*.log
+*.pem
+*.key
+*.zip
+*.tar.gz
+.DS_Store
+coverage/
+.openai/*.local.*

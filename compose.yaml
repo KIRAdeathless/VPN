@@ -1,0 +1,36 @@
+name: nova-vpn
+services:
+  app:
+    build: .
+    image: nova-vpn:local
+    init: true
+    user: "1000:1000"
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3001"
+      DB_PATH: /app/data/nova.sqlite
+      APP_URL: ${DOCKER_APP_URL:-http://localhost:3001}
+    ports:
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - nova-data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 1.5
+    stop_grace_period: 30s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+volumes:
+  nova-data:
