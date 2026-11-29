@@ -10,6 +10,8 @@ import { Store, StoreError } from './store.js';
 import type { User, Order } from './store.js';
 import { validateInitData } from './telegram.js';
 import { StarsPayments } from './stars.js';
+import { SbpPayments } from './yookassa.js';
+import { MockSbpPayments } from './sbp-mock.js';
 import { RemnawaveProvider, ProviderError } from './vpn-provider.js';
 import { SubscriptionError, safeFetchSubscription } from './happ.js';
 import { Provisioner } from './provisioner.js';
@@ -24,7 +26,7 @@ class HttpError extends Error {
 function reject(status: number, code: string, message: string): never { throw new HttpError(status, code, message); }
 const codePattern = /^[A-Za-z0-9_-]{6,64}$/;
 const publicUser = (user: User) => ({ id: user.id, name: user.name, isDemo: user.isDemo });
-const publicOrder = (order: Order) => ({ id: order.id, planId: order.planId, stars: order.stars, status: order.status, createdAt: order.createdAt, paidAt: order.paidAt, mode: order.mode });
+const publicOrder = (order: Order) => ({ id: order.id, planId: order.planId, stars: order.stars, paymentMethod: order.paymentMethod, rubKopecks: order.rubKopecks, status: order.status, createdAt: order.createdAt, paidAt: order.paidAt, mode: order.mode });
 
 export function createApplication(options: {
   config?: Config; store?: Store; provider?: VpnProvider; stars?: StarsPayments;
@@ -38,6 +40,13 @@ export function createApplication(options: {
     allowPreCheckout: () => !config.demoMode && config.paymentsEnabled && provider.enabled,
     ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}) });
   const provisioner = new Provisioner(store, provider, !config.demoMode);
+  const sbp = config.sbpMode === 'mock' ? new MockSbpPayments(store) : new SbpPayments({ store,
+    shopId: config.yookassaShopId, secretKey: config.yookassaSecretKey, testMode: false,
+    returnUrl: `${config.appUrl}/billing`, ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+    ...(config.yookassaTaxSystemCode !== null && config.yookassaVatCode !== null ? { receipt: {
+      taxSystemCode: config.yookassaTaxSystemCode, vatCode: config.yookassaVatCode, paymentMode: config.yookassaPaymentMode,
+    } } : {}),
+  });
   const connections = new Connections(store, config, provider.enabled);
   if (config.demoMode && store.db.prepare('SELECT 1 FROM users WHERE is_demo=0 LIMIT 1').get()) {
     throw new Error('Use a separate DEMO database; live users require the live suspension worker');
@@ -50,11 +59,17 @@ export function createApplication(options: {
   server.setTimeout(20000, socket => socket.destroy());
   const rate = createRateLimit();
   const sessions = new WeakMap<Request, { user: User; token: string }>();
+  const billingSessions = new WeakMap<Request, User>();
   let externalWork = 0;
   let ordinaryWork = 0;
   const pending = new Set<Promise<unknown>>();
   let closed = false;
   const paymentsEnabled = () => !config.demoMode && config.paymentsEnabled && provider.enabled && Boolean(config.botToken && config.webhookSecret);
+  const sbpEnabled = () => config.sbpMode === 'mock' && config.demoMode || config.sbpMode === 'live' && !config.demoMode && provider.enabled && sbp.enabled;
+  const publicSbpPayment = (orderId: string) => {
+    const payment = store.getSbpPayment(orderId);
+    return payment ? { paymentId: payment.paymentId, confirmationUrl: payment.confirmationUrl, status: payment.status, test: payment.test } : null;
+  };
   const publicConfig = () => ({ brand: config.brand, mode: config.demoMode ? 'demo' : 'live', botUsername: config.botUsername,
     supportUrl: config.supportUrl, supportUsername: config.supportUrl?.startsWith('https://t.me/') ? config.supportUrl.slice(13) : undefined,
     happInstallUrl: 'https://happ.info/', referralBonusDays: config.referralBonusDays, plans: config.plans,
@@ -81,6 +96,14 @@ export function createApplication(options: {
     if (!rate.take(`cashier:${user(req).id}`, 12, 4)) { res.setHeader('Retry-After', '10'); return next(new HttpError(429, 'RATE_LIMITED', 'Повторите операцию немного позже.')); }
     next();
   }
+  function billingUser(req: Request): User { return billingSessions.get(req) ?? reject(401, 'BILLING_ACCESS_REQUIRED', 'Откройте вашу платёжную ссылку заново.'); }
+  function authenticateBilling(req: Request, res: Response, next: NextFunction) {
+    const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.get('authorization') || '')?.[1];
+    const account = token ? store.resolveBillingAccess(token) : null;
+    if (!account || account.isDemo !== config.demoMode) return next(new HttpError(401, 'BILLING_ACCESS_REQUIRED', 'Платёжная ссылка истекла или недоступна.'));
+    if (!rate.take(`billing:${account.id}`, 40, 6)) { res.setHeader('Retry-After', '10'); return next(new HttpError(429, 'RATE_LIMITED', 'Повторите немного позже.')); }
+    billingSessions.set(req, account); next();
+  }
   function expensive(handler: (req: Request, res: Response) => Promise<unknown>, { webhook = false } = {}) {
     return async (req: Request, res: Response) => {
       if (externalWork >= 4 || !webhook && ordinaryWork >= 3) { res.setHeader('Retry-After', '2'); reject(503, 'SERVER_BUSY', 'Сервис занят. Повторите позже.'); }
@@ -91,6 +114,20 @@ export function createApplication(options: {
     };
   }
   const kick = () => { void provisioner.flush().catch(() => { /* Durable jobs remain pending. */ }); };
+  let sbpReconciliation: Promise<void> | null = null;
+  function reconcileSbp(): Promise<void> {
+    if (sbpReconciliation) return sbpReconciliation;
+    if (closed || config.sbpMode !== 'live' || !(sbp instanceof SbpPayments) || !sbp.enabled || externalWork >= 4 || ordinaryWork >= 3) return Promise.resolve();
+    const job = store.listPendingSbpReconciliation(1)[0];
+    if (!job || !store.claimSbpReconciliation(job.orderId)) return Promise.resolve();
+    externalWork++; ordinaryWork++;
+    const task = Promise.resolve().then(async () => {
+      await sbp.refreshPayment(job.userId, job.orderId); kick();
+    }).catch(() => { /* The durable backoff preserves retries without logging payment secrets. */ }).finally(() => {
+      externalWork--; ordinaryWork--; pending.delete(task); sbpReconciliation = null;
+    });
+    sbpReconciliation = task; pending.add(task); return task;
+  }
 
   app.use(helmet({ contentSecurityPolicy: { directives: {
     defaultSrc: ["'self'"], scriptSrc: ["'self'", 'https://telegram.org'],
@@ -100,9 +137,9 @@ export function createApplication(options: {
   } }, crossOriginEmbedderPolicy: false, referrerPolicy: { policy: 'no-referrer' } }));
   app.use((req, res, next) => {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-    if (req.path.startsWith('/api/') || req.path.startsWith('/s/')) res.setHeader('Cache-Control', 'no-store, private');
+    if (req.path.startsWith('/api/') || req.path.startsWith('/s/') || req.path === '/billing') res.setHeader('Cache-Control', 'no-store, private');
     if (!['GET', 'HEAD', 'POST'].includes(req.method)) return next(new HttpError(405, 'METHOD_NOT_ALLOWED', 'Метод не поддерживается.'));
-    if (req.method === 'POST' && req.path !== '/api/telegram/webhook') {
+    if (req.method === 'POST' && req.path !== '/api/telegram/webhook' && !req.path.startsWith('/api/yookassa/webhook/')) {
       const origin = req.get('origin');
       if (req.get('sec-fetch-site') === 'cross-site' || origin && origin !== new URL(config.appUrl).origin) return next(new HttpError(403, 'INVALID_ORIGIN', 'Запрос из другого источника отклонён.'));
     }
@@ -110,6 +147,11 @@ export function createApplication(options: {
   });
   app.use(rate.middleware);
   app.use((req, _res, next) => {
+    if (req.method === 'POST' && req.path.startsWith('/api/yookassa/webhook/')) {
+      const supplied = Buffer.from(req.path.slice('/api/yookassa/webhook/'.length));
+      const expected = Buffer.from(config.yookassaWebhookSecret);
+      if (config.sbpMode !== 'live' || !expected.length || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return next(new HttpError(403, 'INVALID_WEBHOOK', 'Webhook не авторизован.'));
+    }
     if (req.method === 'POST' && req.path === '/api/telegram/webhook') {
       const supplied = Buffer.from(req.get('x-telegram-bot-api-secret-token') || '');
       const expected = Buffer.from(config.webhookSecret);
@@ -145,7 +187,8 @@ export function createApplication(options: {
     const plan = config.plans.find(item => item.id === req.body?.planId);
     if (!plan) reject(400, 'UNKNOWN_PLAN', 'Выберите доступный тариф.');
     if (typeof req.body?.requestId !== 'string') reject(400, 'INVALID_REQUEST_ID', 'Обновите страницу и повторите запрос.');
-    let order = store.createOrder(account.id, { ...plan, planId: plan.id, requestId: req.body.requestId });
+    const { rubKopecks: _rubKopecks, ...starsPlan } = plan;
+    let order = store.createOrder(account.id, { ...starsPlan, planId: plan.id, requestId: req.body.requestId });
     if (account.isDemo || order.status === 'paid') return res.json({ order: publicOrder(order) });
     const invoiceUrl = await stars.createInvoice(account.id, order.id);
     order = store.getOrder(account.id, order.id);
@@ -173,6 +216,49 @@ export function createApplication(options: {
     const result = await stars.handleUpdate(req.body);
     kick(); res.json({ ok: true, credited: result.credited });
   }, { webhook: true }));
+  // Independent web checkout. This capability cannot read VPN credentials or log in to the Mini App.
+  app.get('/api/billing/config', (_req, res) => res.json({ mode: sbpEnabled() ? config.sbpMode : 'disabled',
+    plans: config.plans.map(({ id, name, days, rubKopecks }) => ({ id, name, days, rubKopecks })),
+    receiptEmailRequired: config.sbpMode === 'live' && config.yookassaTaxSystemCode !== null,
+  }));
+  app.post('/api/billing/demo', (req, res) => {
+    if (!config.demoMode || config.sbpMode !== 'mock') reject(403, 'SBP_DEMO_DISABLED', 'Локальная симуляция отключена.');
+    if (!rate.take(`billing-demo:${req.ip}`, 3, 2)) reject(429, 'RATE_LIMITED', 'Повторите немного позже.');
+    const account = store.createDemoUser();
+    res.json(store.createBillingAccess(account.id));
+  });
+  app.get('/api/billing/me', authenticateBilling, (req, res) => {
+    const account = billingUser(req);
+    res.json({ user: { name: account.name, isDemo: account.isDemo }, orders: store.listOrders(account.id).filter(order => order.paymentMethod === 'sbp').map(publicOrder) });
+  });
+  app.post('/api/billing/orders', authenticateBilling, expensive(async (req, res) => {
+    if (!sbpEnabled()) reject(503, 'SBP_DISABLED', 'Оплата СБП пока недоступна.');
+    const account = billingUser(req);
+    const plan = config.plans.find(item => item.id === req.body?.planId);
+    if (!plan) reject(400, 'UNKNOWN_PLAN', 'Выберите доступный тариф.');
+    if (typeof req.body?.requestId !== 'string') reject(400, 'INVALID_REQUEST_ID', 'Обновите страницу и повторите запрос.');
+    const order = store.createOrder(account.id, { ...plan, planId: plan.id, requestId: req.body.requestId,
+      paymentMethod: 'sbp', sbpTest: config.sbpMode === 'mock',
+    });
+    if (order.status !== 'paid') await sbp.createPayment(account.id, order.id, req.body?.receiptEmail);
+    res.json({ order: publicOrder(store.getOrder(account.id, order.id)), payment: publicSbpPayment(order.id) });
+  }));
+  app.post('/api/billing/orders/:id/refresh', authenticateBilling, expensive(async (req, res) => {
+    const account = billingUser(req); const order = store.getOrder(account.id, String(req.params.id));
+    if (order.paymentMethod !== 'sbp') reject(404, 'ORDER_NOT_FOUND', 'Заказ не найден.');
+    await sbp.refreshPayment(account.id, order.id); kick();
+    res.json({ order: publicOrder(store.getOrder(account.id, order.id)), payment: publicSbpPayment(order.id) });
+  }));
+  app.post('/api/billing/orders/:id/mock-confirm', authenticateBilling, (req, res) => {
+    if (!config.demoMode || config.sbpMode !== 'mock' || !(sbp instanceof MockSbpPayments)) reject(403, 'SBP_DEMO_DISABLED', 'Локальная симуляция отключена.');
+    const account = billingUser(req); const id = String(req.params.id);
+    sbp.confirm(account.id, id);
+    res.json({ order: publicOrder(store.getOrder(account.id, id)), payment: publicSbpPayment(id) });
+  });
+  app.post('/api/yookassa/webhook/:key', expensive(async (req, res) => {
+    if (!(sbp instanceof SbpPayments) || config.sbpMode !== 'live') reject(403, 'SBP_DISABLED', 'Webhook недоступен.');
+    await sbp.handleNotification(req.body); kick(); res.json({ ok: true });
+  }, { webhook: true }));
   app.get('/s/:token', expensive(async (req, res) => {
     const access = connections.resolve(req.params.token);
     if (!access) reject(404, 'SUBSCRIPTION_NOT_FOUND', 'Подписка недоступна или срок доступа закончился.');
@@ -193,7 +279,10 @@ export function createApplication(options: {
     return res.send(upstream.body);
   }));
   const clientDirectory = options.clientDirectory ?? path.resolve('dist/client');
-  if (existsSync(path.join(clientDirectory, 'index.html'))) app.use(express.static(clientDirectory, { dotfiles: 'deny', index: 'index.html' }));
+  if (existsSync(path.join(clientDirectory, 'index.html'))) {
+    app.get('/billing', (_req, res) => res.sendFile(path.join(clientDirectory, 'index.html')));
+    app.use(express.static(clientDirectory, { dotfiles: 'deny', index: 'index.html' }));
+  }
   app.use((_req, _res, next) => next(new HttpError(404, 'NOT_FOUND', 'Страница не найдена.')));
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) return res.end();
@@ -206,9 +295,9 @@ export function createApplication(options: {
     console.error('Request failed:', error instanceof Error ? error.name : 'Error');
     return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'Не удалось выполнить операцию. Повторите позже.' } });
   });
-  const timer = options.enableTimers === false ? null : setInterval(kick, 10000);
+  const timer = options.enableTimers === false ? null : setInterval(() => { kick(); void reconcileSbp(); }, 10000);
   timer?.unref();
-  if (options.enableTimers !== false) kick();
+  if (options.enableTimers !== false) { kick(); void reconcileSbp(); }
   async function close() {
     if (closed) return; closed = true;
     if (timer) clearInterval(timer);
@@ -216,5 +305,5 @@ export function createApplication(options: {
     await Promise.allSettled([...pending]);
     await provisioner.close(); store.close();
   }
-  return { app, server, store, config, provider, stars, provisioner, connections, close };
+  return { app, server, store, config, provider, stars, sbp, provisioner, connections, reconcileSbp, close };
 }

@@ -267,7 +267,7 @@ function App() {
   function HistoryList() {
     if (!me?.orders.length) return <div className="empty-state"><History size={30} /><strong>Здесь будет история оплат</strong><p>После оформления подписки вы увидите сумму и статус каждого заказа.</p></div>;
     return <div className="history-list">{me.orders.map(item => <div className="history-row" key={item.id}>
-      <span className="history-icon"><CreditCard size={19} /></span><div><strong>{config?.plans.find(plan => plan.id === item.planId)?.name || 'Подписка VPN'}</strong><small>{date(item.createdAt)}</small></div><div className="history-value"><strong><Star size={14} /> {item.stars}</strong><span className={`status-pill ${isPaid(item) ? 'success' : ''}`}>{item.status === 'demo_paid' ? 'Демо' : isPaid(item) ? 'Оплачен' : ['failed', 'cancelled'].includes(item.status) ? 'Отменён' : 'Ожидает'}</span></div>
+      <span className="history-icon"><CreditCard size={19} /></span><div><strong>{config?.plans.find(plan => plan.id === item.planId)?.name || 'Подписка VPN'}</strong><small>{date(item.createdAt)}</small></div><div className="history-value"><strong>{item.paymentMethod === 'sbp' ? new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB' }).format((item.rubKopecks ?? 0) / 100) : <><Star size={14} /> {item.stars}</>}</strong><span className={`status-pill ${isPaid(item) ? 'success' : ''}`}>{item.status === 'demo_paid' ? 'Демо' : isPaid(item) ? 'Оплачен' : ['failed', 'cancelled'].includes(item.status) ? 'Отменён' : 'Ожидает'}</span></div>
     </div>)}</div>;
   }
 

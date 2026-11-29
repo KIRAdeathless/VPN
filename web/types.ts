@@ -51,6 +51,8 @@ export interface Order {
   id: string;
   planId: string;
   stars: number;
+  paymentMethod?: 'stars' | 'sbp';
+  rubKopecks?: number | null;
   status: string;
   createdAt: string;
   invoiceUrl?: string;

@@ -4,6 +4,8 @@
   "implemented": [
     "Telegram Mini App dashboard and Telegram initData authentication",
     "Telegram Stars invoices and idempotent payment ledger",
+    "Independent SBP web checkout, YooKassa adapter and local payment simulation",
+    "Verified SBP receipts, refund review and durable payment reconciliation",
     "Referral reward after the invited user's first confirmed purchase",
     "Remnawave user provisioning, renewal and suspension",
     "Happ subscription import and locally generated QR codes",
@@ -12,7 +14,7 @@
     "Local demo, static UI preview and Docker deployment configuration"
   ],
   "verification": {
-    "automated_tests": { "passed": 63, "failed": 0 },
+    "automated_tests": { "passed": 95, "failed": 0 },
     "typescript_check": "passed",
     "production_build": "passed",
     "static_preview_build": "passed",
@@ -21,6 +23,7 @@
     "docker_image_runtime": "not_verified",
     "browser_visual_qa": "not_verified",
     "live_telegram_payment": "not_verified",
+    "live_sbp_payment": "not_verified",
     "live_vpn_tunnel": "not_verified"
   },
   "deployment_requirements": [
@@ -28,7 +31,8 @@
     "HTTPS application domain and subscription domain",
     "New Telegram bot token and Main Mini App configuration",
     "Private deployment environment settings from .env.example",
-    "End-to-end tests with Happ and Telegram Stars before enabling sales"
+    "End-to-end tests with Happ and Telegram Stars before enabling sales",
+    "Approved YooKassa merchant and SBP enabled for the independent web checkout"
   ],
   "preview": "Static preview demonstrates the interface; it does not provide a VPN tunnel or process real payments."
 }

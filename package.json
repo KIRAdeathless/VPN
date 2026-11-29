@@ -12,9 +12,10 @@
     "build": "vite build --outDir dist/client && tsc -p tsconfig.server.json",
     "build:preview": "node scripts/build-preview.mjs",
     "check": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.app.json --noEmit",
-    "test": "node --import tsx --test test/*.test.ts",
+    "test": "node --import tsx --test --test-isolation=none test/*.test.ts",
     "start": "node --env-file-if-exists=.env dist/server/index.js",
-    "bot:configure": "node --env-file-if-exists=.env --import tsx scripts/configure-bot.ts"
+    "bot:configure": "node --env-file-if-exists=.env --import tsx scripts/configure-bot.ts",
+    "sbp:link": "node --env-file-if-exists=.env --import tsx scripts/create-billing-link.ts"
   },
   "dependencies": {
     "express": "^5.3.0",

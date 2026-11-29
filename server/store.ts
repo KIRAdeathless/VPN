@@ -39,6 +39,11 @@ export type Order = {
   trafficLimitBytes: number; requestId: string; mode: 'demo' | 'live';
   status: 'pending' | 'authorized' | 'paid' | 'failed' | 'review';
   createdAt: string; paidAt: string | null; invoiceUrl: string | null;
+  paymentMethod: 'stars' | 'sbp'; rubKopecks: number | null; sbpTest: boolean | null;
+};
+export type SbpPayment = {
+  orderId: string; paymentId: string; confirmationUrl: string | null; test: boolean;
+  status: 'pending' | 'paid' | 'canceled'; createdAt: string;
 };
 export type ProvisionJob = {
   userId: string; version: number; providerUsername: string; expiresAt: string;
@@ -57,7 +62,7 @@ export type Subscription = {
   totalTrafficBytes: number; lastSyncedAt: string | null; reviewRequired: boolean; lastError: string | null;
 };
 type DbUser = { id: string; telegram_id: string | null; name: string; username: string | null; is_demo: number; referral_code: string; inviter_id: string | null; created_at: number };
-type DbOrder = { id: string; user_id: string; plan_id: string; days: number; stars: number; device_limit: number; traffic_limit_bytes: number; request_id: string; mode: 'demo' | 'live'; status: Order['status']; created_at: number; paid_at: number | null; invoice_url: string | null };
+type DbOrder = { id: string; user_id: string; plan_id: string; days: number; stars: number; device_limit: number; traffic_limit_bytes: number; request_id: string; mode: 'demo' | 'live'; status: Order['status']; created_at: number; paid_at: number | null; invoice_url: string | null; payment_method: Order['paymentMethod']; rub_kopecks: number | null; sbp_test: number | null };
 type DbSubscription = { user_id: string; expires_at: number | null; plan_id: string | null; device_limit: number; version: number; provider_username: string; provider_id: number | null; subscription_url: string | null; provision_state: Subscription['provisionState']; used_traffic_bytes: number; traffic_limit_bytes: number; synced_at: number | null; review_required: number; last_error: string | null };
 
 /** One authoritative application process. All entitlement/reward changes commit atomically. */
@@ -99,6 +104,12 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id,created_at);
       CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
+      CREATE TABLE IF NOT EXISTS billing_access (
+        token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS billing_access_user ON billing_access(user_id,created_at);
+      CREATE INDEX IF NOT EXISTS billing_access_expiry ON billing_access(expires_at);
       CREATE TABLE IF NOT EXISTS subscriptions (
         user_id TEXT PRIMARY KEY REFERENCES users(id), expires_at INTEGER, plan_id TEXT,
         device_limit INTEGER NOT NULL DEFAULT 3, version INTEGER NOT NULL DEFAULT 0,
@@ -122,6 +133,31 @@ export class Store {
       CREATE TABLE IF NOT EXISTS stars_charges (
         charge_id TEXT PRIMARY KEY, order_id TEXT NOT NULL UNIQUE REFERENCES orders(id), user_id TEXT NOT NULL REFERENCES users(id),
         stars INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sbp_requests (
+        order_id TEXT PRIMARY KEY REFERENCES orders(id), request_hash TEXT NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sbp_payments (
+        order_id TEXT PRIMARY KEY REFERENCES orders(id), payment_id TEXT UNIQUE NOT NULL,
+        confirmation_url TEXT, test INTEGER NOT NULL CHECK(test IN(0,1)),
+        status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sbp_reconciliation (
+        order_id TEXT PRIMARY KEY REFERENCES orders(id), retry_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS sbp_reconciliation_due ON sbp_reconciliation(retry_at);
+      CREATE TABLE IF NOT EXISTS sbp_charges (
+        payment_id TEXT PRIMARY KEY REFERENCES sbp_payments(payment_id), order_id TEXT UNIQUE NOT NULL REFERENCES orders(id),
+        user_id TEXT NOT NULL REFERENCES users(id), rub_kopecks INTEGER NOT NULL CHECK(rub_kopecks>0),
+        test INTEGER NOT NULL CHECK(test IN(0,1)), created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sbp_payment_reviews (
+        payment_id TEXT PRIMARY KEY REFERENCES sbp_charges(payment_id), order_id TEXT NOT NULL REFERENCES orders(id),
+        rub_kopecks INTEGER NOT NULL CHECK(rub_kopecks>0), created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sbp_refund_reviews (
+        refund_id TEXT PRIMARY KEY, payment_id TEXT NOT NULL REFERENCES sbp_charges(payment_id),
+        order_id TEXT NOT NULL REFERENCES orders(id), rub_kopecks INTEGER NOT NULL CHECK(rub_kopecks>0), created_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS entitlement_events (
         reference TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), days INTEGER NOT NULL CHECK(days>0),
@@ -151,7 +187,20 @@ export class Store {
       CREATE TRIGGER IF NOT EXISTS users_inviter_immutable BEFORE UPDATE OF inviter_id ON users
         WHEN OLD.inviter_id IS NOT NEW.inviter_id BEGIN SELECT RAISE(ABORT,'Inviter is immutable'); END;
     `);
-    for (const table of ['stars_charges', 'entitlement_events', 'qualified_users', 'referral_rewards', 'refund_reviews']) {
+    // Additive migration keeps existing Stars invoices and their immutable receipts valid.
+    const orderColumns = new Set((this.db.prepare('PRAGMA table_info(orders)').all() as Array<{ name: string }>).map(column => column.name));
+    if (!orderColumns.has('payment_method')) this.db.exec("ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'stars'");
+    if (!orderColumns.has('rub_kopecks')) this.db.exec('ALTER TABLE orders ADD COLUMN rub_kopecks INTEGER');
+    if (!orderColumns.has('sbp_test')) this.db.exec('ALTER TABLE orders ADD COLUMN sbp_test INTEGER');
+    // Recover already-bound pending payments when upgrading an existing database.
+    this.db.prepare(`INSERT OR IGNORE INTO sbp_reconciliation(order_id,retry_at,attempts)
+      SELECT p.order_id,?,0 FROM sbp_payments p JOIN orders o ON o.id=p.order_id JOIN users u ON u.id=o.user_id
+      WHERE p.status='pending' AND o.status='pending' AND o.payment_method='sbp' AND o.sbp_test=0 AND p.test=0 AND u.is_demo=0`).run(this.now() + 30000);
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS sbp_payment_binding_immutable BEFORE UPDATE OF order_id,payment_id,confirmation_url,test ON sbp_payments
+      BEGIN SELECT RAISE(ABORT,'Payment binding is immutable'); END;
+      CREATE TRIGGER IF NOT EXISTS sbp_payments_no_delete BEFORE DELETE ON sbp_payments
+      BEGIN SELECT RAISE(ABORT,'Payment binding is immutable'); END;`);
+    for (const table of ['sbp_requests', 'sbp_charges', 'sbp_payment_reviews', 'sbp_refund_reviews', 'stars_charges', 'entitlement_events', 'qualified_users', 'referral_rewards', 'refund_reviews']) {
       this.db.exec(`CREATE TRIGGER IF NOT EXISTS ${table}_no_update BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT,'Append-only record'); END;
         CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table} BEGIN SELECT RAISE(ABORT,'Append-only record'); END;`);
     }
@@ -226,6 +275,24 @@ export class Store {
   }
   revokeSession(token: string) { this.db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hash(token)); }
 
+  /** A scoped checkout capability never authenticates a normal application session. */
+  createBillingAccess(userId: string, ttlSeconds = 1800) {
+    if (!this.getUser(userId)) fail('USER_NOT_FOUND', 404);
+    integer(ttlSeconds, 60, 3600, 'BILLING_TTL');
+    const token = randomBytes(32).toString('base64url'); const now = this.now(); const expiresAt = now + ttlSeconds * 1000;
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM billing_access WHERE token_hash IN (SELECT token_hash FROM billing_access WHERE expires_at<=? LIMIT 500)').run(now);
+      this.db.prepare('INSERT INTO billing_access(token_hash,user_id,expires_at,created_at) VALUES (?,?,?,?)').run(hash(token), userId, expiresAt, now);
+      this.db.prepare('DELETE FROM billing_access WHERE user_id=? AND token_hash NOT IN (SELECT token_hash FROM billing_access WHERE user_id=? ORDER BY created_at DESC,rowid DESC LIMIT 5)').run(userId, userId);
+    });
+    return { token, expiresAt };
+  }
+  resolveBillingAccess(token: string): User | null {
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
+    const access = this.db.prepare('SELECT user_id,expires_at FROM billing_access WHERE token_hash=?').get(hash(token)) as { user_id: string; expires_at: number } | undefined;
+    return access && access.expires_at > this.now() ? this.getUser(access.user_id) : null;
+  }
+
   private subscriptionRow(userId: string) {
     const row = this.db.prepare('SELECT * FROM subscriptions WHERE user_id=?').get(userId) as DbSubscription | undefined;
     if (!row) fail('USER_NOT_FOUND', 404);
@@ -247,7 +314,8 @@ export class Store {
   private order(row: DbOrder): Order {
     return { id: row.id, userId: row.user_id, planId: row.plan_id, days: row.days, stars: row.stars,
       deviceLimit: row.device_limit, trafficLimitBytes: row.traffic_limit_bytes, requestId: row.request_id, mode: row.mode,
-      status: row.status, createdAt: iso(row.created_at), paidAt: row.paid_at === null ? null : iso(row.paid_at), invoiceUrl: row.invoice_url };
+      status: row.status, createdAt: iso(row.created_at), paidAt: row.paid_at === null ? null : iso(row.paid_at), invoiceUrl: row.invoice_url,
+      paymentMethod: row.payment_method, rubKopecks: row.rub_kopecks, sbpTest: row.sbp_test === null ? null : row.sbp_test === 1 };
   }
   getOrder(userId: string, id: string): Order {
     const row = this.db.prepare('SELECT * FROM orders WHERE id=? AND user_id=?').get(id, userId) as DbOrder | undefined;
@@ -262,24 +330,30 @@ export class Store {
     integer(limit, 1, 100, 'ORDER_LIMIT');
     return (this.db.prepare('SELECT * FROM orders WHERE user_id=? ORDER BY created_at DESC,rowid DESC LIMIT ?').all(userId, limit) as DbOrder[]).map(row => this.order(row));
   }
-  createOrder(userId: string, input: { planId: string; days: number; stars: number; deviceLimit: number; requestId: string; trafficLimitBytes?: number }) {
+  createOrder(userId: string, input: { planId: string; days: number; stars: number; deviceLimit: number; requestId: string; trafficLimitBytes?: number; paymentMethod?: Order['paymentMethod']; rubKopecks?: number; sbpTest?: boolean }) {
     const user = this.getUser(userId); if (!user) fail('USER_NOT_FOUND', 404);
     text(input.planId, 'PLAN_ID', 64); text(input.requestId, 'REQUEST_ID', 100);
     if (!/^[A-Za-z0-9_-]{8,100}$/.test(input.requestId)) fail('INVALID_REQUEST_ID');
     integer(input.days, 1, 3660, 'DAYS'); integer(input.stars, 1, 10_000_000, 'STARS'); integer(input.deviceLimit, 1, 100, 'DEVICE_LIMIT');
     integer(input.trafficLimitBytes ?? 0, 0, Number.MAX_SAFE_INTEGER, 'TRAFFIC_LIMIT');
+    const paymentMethod = input.paymentMethod ?? 'stars';
+    if (!['stars', 'sbp'].includes(paymentMethod)) fail('INVALID_PAYMENT_METHOD');
+    const rubKopecks = paymentMethod === 'sbp' ? integer(input.rubKopecks!, 1, 100_000_000, 'RUB_KOPECKS') : null;
+    const sbpTest = paymentMethod === 'sbp' ? input.sbpTest : null;
+    if (paymentMethod === 'sbp' && (typeof sbpTest !== 'boolean' || sbpTest !== user.isDemo)) fail('SBP_MODE_MISMATCH', 409);
+    if (paymentMethod === 'stars' && (input.rubKopecks !== undefined || input.sbpTest !== undefined)) fail('INVALID_PAYMENT_METHOD');
     return this.transaction(() => {
       if (this.subscriptionRow(userId).review_required) fail('ACCOUNT_REVIEW_REQUIRED', 409);
       const existing = this.db.prepare('SELECT * FROM orders WHERE user_id=? AND request_id=?').get(userId, input.requestId) as DbOrder | undefined;
       if (existing) {
-        if (existing.plan_id !== input.planId || existing.days !== input.days || existing.stars !== input.stars || existing.device_limit !== input.deviceLimit || existing.traffic_limit_bytes !== (input.trafficLimitBytes ?? 0)) fail('IDEMPOTENCY_CONFLICT', 409);
+        if (existing.plan_id !== input.planId || existing.days !== input.days || existing.stars !== input.stars || existing.device_limit !== input.deviceLimit || existing.traffic_limit_bytes !== (input.trafficLimitBytes ?? 0) || existing.payment_method !== paymentMethod || existing.rub_kopecks !== rubKopecks || existing.sbp_test !== (sbpTest === null ? null : Number(sbpTest))) fail('IDEMPOTENCY_CONFLICT', 409);
         return this.order(existing);
       }
       const pending = this.db.prepare("SELECT count(*) AS n FROM orders WHERE user_id=? AND status IN('pending','authorized') AND created_at>?").get(userId, this.now() - ORDER_TTL) as { n: number };
       if (pending.n >= 5) fail('TOO_MANY_PENDING_ORDERS', 429);
       const id = randomUUID();
-      this.db.prepare('INSERT INTO orders(id,user_id,plan_id,days,stars,device_limit,traffic_limit_bytes,request_id,mode,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
-        .run(id, userId, input.planId, input.days, input.stars, input.deviceLimit, input.trafficLimitBytes ?? 0, input.requestId, user.isDemo ? 'demo' : 'live', this.now());
+      this.db.prepare('INSERT INTO orders(id,user_id,plan_id,days,stars,device_limit,traffic_limit_bytes,request_id,mode,created_at,payment_method,rub_kopecks,sbp_test) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(id, userId, input.planId, input.days, input.stars, input.deviceLimit, input.trafficLimitBytes ?? 0, input.requestId, user.isDemo ? 'demo' : 'live', this.now(), paymentMethod, rubKopecks, sbpTest === null ? null : Number(sbpTest));
       return this.getOrder(userId, id);
     });
   }
@@ -287,7 +361,7 @@ export class Store {
     const order = this.getOrder(userId, orderId);
     const url = new URL(invoiceUrl);
     if (url.protocol !== 'https:' || !['t.me', 'telegram.me'].includes(url.hostname) || url.username || url.password || invoiceUrl.length > 4096) fail('INVALID_INVOICE_URL');
-    if (order.mode !== 'live' || !['pending', 'authorized'].includes(order.status)) fail('ORDER_NOT_PAYABLE', 409);
+    if (order.paymentMethod !== 'stars' || order.mode !== 'live' || !['pending', 'authorized'].includes(order.status)) fail('ORDER_NOT_PAYABLE', 409);
     this.db.prepare('UPDATE orders SET invoice_url=COALESCE(invoice_url,?) WHERE id=?').run(invoiceUrl, orderId);
     return this.getOrder(userId, orderId).invoiceUrl!;
   }
@@ -300,7 +374,7 @@ export class Store {
     text(input.queryId, 'QUERY_ID', 200);
     return this.transaction(() => {
       const order = this.getOrderForPayment(input.orderId); const user = order ? this.getUser(order.userId) : null;
-      if (!order || !user || user.isDemo || order.mode !== 'live' || user.telegramId !== input.telegramId || input.currency !== 'XTR' || input.totalAmount !== order.stars ||
+      if (!order || !user || order.paymentMethod !== 'stars' || user.isDemo || order.mode !== 'live' || user.telegramId !== input.telegramId || input.currency !== 'XTR' || input.totalAmount !== order.stars ||
         !['pending', 'authorized'].includes(order.status) || Date.parse(order.createdAt) + ORDER_TTL <= this.now() || this.subscriptionRow(user.id).review_required) return false;
       const authorization = this.db.prepare('SELECT query_id FROM stars_authorizations WHERE order_id=?').get(order.id) as { query_id: string } | undefined;
       if (authorization) return authorization.query_id === input.queryId;
@@ -330,7 +404,7 @@ export class Store {
     text(input.chargeId, 'CHARGE_ID', 512);
     return this.transaction(() => {
       const order = this.getOrderForPayment(input.orderId); const user = order ? this.getUser(order.userId) : null;
-      if (!order || !user || user.isDemo || order.mode !== 'live' || user.telegramId !== input.telegramId || input.currency !== 'XTR' || input.totalAmount !== order.stars) fail('PAYMENT_MISMATCH', 409);
+      if (!order || !user || order.paymentMethod !== 'stars' || user.isDemo || order.mode !== 'live' || user.telegramId !== input.telegramId || input.currency !== 'XTR' || input.totalAmount !== order.stars) fail('PAYMENT_MISMATCH', 409);
       const receipt = this.db.prepare('SELECT * FROM stars_charges WHERE charge_id=? OR order_id=?').get(input.chargeId, order.id) as { charge_id: string; order_id: string; user_id: string; stars: number } | undefined;
       if (receipt) {
         if (receipt.charge_id !== input.chargeId || receipt.order_id !== order.id || receipt.user_id !== user.id || receipt.stars !== order.stars) fail('PAYMENT_RECEIPT_CONFLICT', 409);
@@ -351,10 +425,164 @@ export class Store {
       return { credited: true, userId: user.id, rewardGranted, ...(inviterId ? { inviterId } : {}) };
     });
   }
+  registerSbpRequest(userId: string, orderId: string, requestHash: string) {
+    if (!/^[a-f0-9]{64}$/.test(requestHash)) fail('INVALID_REQUEST_HASH');
+    return this.transaction(() => {
+      const order = this.getOrder(userId, orderId);
+      if (order.paymentMethod !== 'sbp') fail('INVALID_PAYMENT_METHOD', 409);
+      const existing = this.db.prepare('SELECT request_hash,created_at FROM sbp_requests WHERE order_id=?').get(orderId) as { request_hash: string; created_at: number } | undefined;
+      if (existing) {
+        if (existing.request_hash !== requestHash) fail('IDEMPOTENCY_CONFLICT', 409);
+        return { createdAt: iso(existing.created_at) };
+      }
+      if (order.status !== 'pending' || Date.parse(order.createdAt) + ORDER_TTL <= this.now()) fail('ORDER_NOT_PAYABLE', 409);
+      const createdAt = this.now();
+      this.db.prepare('INSERT INTO sbp_requests(order_id,request_hash,created_at) VALUES (?,?,?)').run(orderId, requestHash, createdAt);
+      return { createdAt: iso(createdAt) };
+    });
+  }
+  getSbpPayment(orderId: string): SbpPayment | null {
+    const row = this.db.prepare('SELECT * FROM sbp_payments WHERE order_id=?').get(orderId) as { order_id: string; payment_id: string; confirmation_url: string | null; test: number; status: SbpPayment['status']; created_at: number } | undefined;
+    return row ? { orderId: row.order_id, paymentId: row.payment_id, confirmationUrl: row.confirmation_url, test: row.test === 1, status: row.status, createdAt: iso(row.created_at) } : null;
+  }
+  bindSbpPayment(userId: string, orderId: string, input: { paymentId: string; confirmationUrl: string | null; test: boolean }): SbpPayment {
+    text(input.paymentId, 'SBP_PAYMENT_ID', 64);
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(input.paymentId)) fail('INVALID_SBP_PAYMENT_ID');
+    if (typeof input.test !== 'boolean') fail('INVALID_SBP_TEST');
+    if (input.confirmationUrl !== null) {
+      let url: URL;
+      try { url = new URL(input.confirmationUrl); } catch { fail('INVALID_SBP_CONFIRMATION_URL'); }
+      const host = url.hostname.toLowerCase();
+      if (url.protocol !== 'https:' || url.username || url.password || url.port || input.confirmationUrl.length > 4096 ||
+        !['yoomoney.ru', 'yookassa.ru'].some(allowed => host === allowed || host.endsWith('.' + allowed))) fail('INVALID_SBP_CONFIRMATION_URL');
+    }
+    return this.transaction(() => {
+      const order = this.getOrder(userId, orderId); const user = this.getUser(userId)!;
+      if (order.paymentMethod !== 'sbp' || order.sbpTest !== input.test || user.isDemo !== input.test) fail('SBP_PAYMENT_MISMATCH', 409);
+      const existing = this.getSbpPayment(orderId);
+      if (existing) {
+        if (existing.paymentId !== input.paymentId || existing.test !== input.test || input.confirmationUrl !== null && existing.confirmationUrl !== input.confirmationUrl) fail('SBP_PAYMENT_CONFLICT', 409);
+        return existing;
+      }
+      if (order.status !== 'pending') fail('ORDER_NOT_PAYABLE', 409);
+      if (this.db.prepare('SELECT 1 FROM sbp_payments WHERE payment_id=?').get(input.paymentId)) fail('SBP_PAYMENT_CONFLICT', 409);
+      this.db.prepare('INSERT INTO sbp_payments(order_id,payment_id,confirmation_url,test,created_at) VALUES (?,?,?,?,?)').run(orderId, input.paymentId, input.confirmationUrl, Number(input.test), this.now());
+      if (!input.test) this.db.prepare('INSERT INTO sbp_reconciliation(order_id,retry_at,attempts) VALUES (?,?,0)').run(orderId, this.now() + 30000);
+      return this.getSbpPayment(orderId)!;
+    });
+  }
+  listPendingSbpReconciliation(limit = 3): Array<{ orderId: string; userId: string }> {
+    integer(limit, 1, 20, 'SBP_RECONCILIATION_LIMIT');
+    const rows = this.db.prepare(`SELECT o.id AS order_id,o.user_id FROM sbp_reconciliation r
+      JOIN orders o ON o.id=r.order_id JOIN sbp_payments p ON p.order_id=o.id JOIN users u ON u.id=o.user_id
+      WHERE r.retry_at<=? AND o.created_at>=? AND o.status='pending' AND p.status='pending'
+        AND o.payment_method='sbp' AND o.sbp_test=0 AND p.test=0 AND u.is_demo=0
+      ORDER BY r.retry_at,o.id LIMIT ?`).all(this.now(), this.now() - 72 * 3600000, limit) as Array<{ order_id: string; user_id: string }>;
+    return rows.map(row => ({ orderId: row.order_id, userId: row.user_id }));
+  }
+  /** Claim before the remote GET; a crash or timeout preserves the next retry deadline. */
+  claimSbpReconciliation(orderId: string): boolean {
+    const now = this.now();
+    const result = this.db.prepare(`UPDATE sbp_reconciliation
+      SET retry_at=?+min(300000,30000*(1<<min(attempts,4))),attempts=attempts+1
+      WHERE order_id=? AND retry_at<=? AND EXISTS (
+        SELECT 1 FROM orders o JOIN sbp_payments p ON p.order_id=o.id JOIN users u ON u.id=o.user_id
+        WHERE o.id=sbp_reconciliation.order_id AND o.created_at>=? AND o.status='pending' AND p.status='pending'
+          AND o.payment_method='sbp' AND o.sbp_test=0 AND p.test=0 AND u.is_demo=0
+      )`).run(now, orderId, now, now - 72 * 3600000);
+    return result.changes === 1;
+  }
+  settleSbpPayment(input: { orderId: string; paymentId: string; rubKopecks: number; currency: string; test: boolean }) {
+    return this.transaction(() => {
+      const order = this.getOrderForPayment(input.orderId); const user = order ? this.getUser(order.userId) : null;
+      const payment = this.getSbpPayment(input.orderId);
+      if (!order || !user || order.paymentMethod !== 'sbp' || !payment || payment.paymentId !== input.paymentId || input.currency !== 'RUB' ||
+        !Number.isSafeInteger(input.rubKopecks) || input.rubKopecks !== order.rubKopecks || typeof input.test !== 'boolean' ||
+        input.test !== order.sbpTest || input.test !== payment.test || input.test !== user.isDemo || order.mode !== (input.test ? 'demo' : 'live')) fail('SBP_PAYMENT_MISMATCH', 409);
+      const charge = this.db.prepare('SELECT * FROM sbp_charges WHERE payment_id=? OR order_id=?').get(input.paymentId, order.id) as { payment_id: string; order_id: string; user_id: string; rub_kopecks: number; test: number } | undefined;
+      if (charge) {
+        if (charge.payment_id !== input.paymentId || charge.order_id !== order.id || charge.user_id !== user.id || charge.rub_kopecks !== input.rubKopecks || charge.test !== Number(input.test)) fail('SBP_PAYMENT_CONFLICT', 409);
+        return { credited: false, userId: user.id, rewardGranted: false };
+      }
+      if (order.status !== 'pending' || payment.status !== 'pending') fail('ORDER_NOT_PAYABLE', 409);
+      this.db.prepare('INSERT INTO sbp_charges(payment_id,order_id,user_id,rub_kopecks,test,created_at) VALUES (?,?,?,?,?,?)').run(input.paymentId, order.id, user.id, input.rubKopecks, Number(input.test), this.now());
+      this.grant(user.id, { days: order.days, reference: `sbp:${input.paymentId}`, reason: input.test ? 'demo' : 'payment', planId: order.planId, deviceLimit: order.deviceLimit, trafficLimitBytes: order.trafficLimitBytes });
+      this.db.prepare("UPDATE sbp_payments SET status='paid' WHERE order_id=?").run(order.id);
+      this.db.prepare("UPDATE orders SET status='paid',paid_at=? WHERE id=?").run(this.now(), order.id);
+      let rewardGranted = false; let inviterId: string | undefined;
+      if (!input.test) {
+        const qualified = this.db.prepare('INSERT OR IGNORE INTO qualified_users(user_id,order_id,created_at) VALUES (?,?,?)').run(user.id, order.id, this.now());
+        const inviter = user.inviterId ? this.getUser(user.inviterId) : null;
+        if (qualified.changes === 1 && inviter && !inviter.isDemo && inviter.id !== user.id) {
+          this.db.prepare('INSERT INTO referral_rewards(referred_user_id,inviter_id,order_id,days,created_at) VALUES (?,?,?,?,?)').run(user.id, inviter.id, order.id, this.referralBonusDays, this.now());
+          this.grant(inviter.id, { days: this.referralBonusDays, reference: `referral:${user.id}`, reason: 'referral' });
+          rewardGranted = true; inviterId = inviter.id;
+        }
+      }
+      return { credited: true, userId: user.id, rewardGranted, ...(inviterId ? { inviterId } : {}) };
+    });
+  }
+  markSbpCanceled(orderId: string, paymentId: string) {
+    return this.transaction(() => {
+      const order = this.getOrderForPayment(orderId); const payment = this.getSbpPayment(orderId);
+      if (!order || order.paymentMethod !== 'sbp' || !payment || payment.paymentId !== paymentId) fail('SBP_PAYMENT_MISMATCH', 409);
+      if (payment.status === 'paid' || ['paid', 'review'].includes(order.status)) fail('SBP_PAYMENT_CONFLICT', 409);
+      this.db.prepare("UPDATE sbp_payments SET status='canceled' WHERE order_id=?").run(orderId);
+      this.db.prepare("UPDATE orders SET status='failed' WHERE id=? AND status='pending'").run(orderId);
+      return { credited: false, userId: order.userId, canceled: true };
+    });
+  }
+  markSbpRefundReview(input: { orderId: string; paymentId: string; refundId: string; rubKopecks: number; currency: string; test: boolean }) {
+    text(input.refundId, 'SBP_REFUND_ID', 64);
+    return this.transaction(() => {
+      const order = this.getOrderForPayment(input.orderId); const payment = this.getSbpPayment(input.orderId);
+      const charge = this.db.prepare('SELECT * FROM sbp_charges WHERE payment_id=?').get(input.paymentId) as { order_id: string; user_id: string; rub_kopecks: number; test: number } | undefined;
+      if (!order || order.paymentMethod !== 'sbp' || !payment || !charge || charge.order_id !== order.id || payment.paymentId !== input.paymentId || input.currency !== 'RUB' ||
+        typeof input.test !== 'boolean' || input.test !== order.sbpTest || input.test !== payment.test || Number(input.test) !== charge.test ||
+        !Number.isSafeInteger(input.rubKopecks) || input.rubKopecks < 1 || input.rubKopecks > charge.rub_kopecks) fail('SBP_REFUND_MISMATCH', 409);
+      const existing = this.db.prepare('SELECT payment_id,order_id,rub_kopecks FROM sbp_refund_reviews WHERE refund_id=?').get(input.refundId) as { payment_id: string; order_id: string; rub_kopecks: number } | undefined;
+      if (existing) {
+        if (existing.payment_id !== input.paymentId || existing.order_id !== order.id || existing.rub_kopecks !== input.rubKopecks) fail('SBP_REFUND_CONFLICT', 409);
+        return { userId: charge.user_id, credited: false, reviewRequired: true };
+      }
+      const prior = this.db.prepare('SELECT COALESCE(sum(rub_kopecks),0) AS total FROM sbp_refund_reviews WHERE payment_id=?').get(input.paymentId) as { total: number };
+      if (prior.total + input.rubKopecks > charge.rub_kopecks) fail('SBP_REFUND_MISMATCH', 409);
+      this.db.prepare('INSERT INTO sbp_refund_reviews(refund_id,payment_id,order_id,rub_kopecks,created_at) VALUES (?,?,?,?,?)').run(input.refundId, input.paymentId, order.id, input.rubKopecks, this.now());
+      this.db.prepare("UPDATE orders SET status='review' WHERE id=?").run(order.id);
+      if (order.status !== 'review') {
+        if (input.test) this.db.prepare('UPDATE subscriptions SET review_required=1,version=version+1 WHERE user_id=?').run(charge.user_id);
+        else this.queueSuspension(charge.user_id);
+        const inviter = this.db.prepare('SELECT inviter_id FROM referral_rewards WHERE order_id=?').get(order.id) as { inviter_id: string } | undefined;
+        if (inviter) this.queueSuspension(inviter.inviter_id);
+      }
+      return { userId: charge.user_id, credited: false, reviewRequired: true };
+    });
+  }
+
+  /** A provider GET may reveal a refund before its individual refund notification arrives. */
+  reviewSbpRefundedPayment(input: { orderId: string; paymentId: string; rubKopecks: number; currency: string; test: boolean }) {
+    return this.transaction(() => {
+      const order = this.getOrderForPayment(input.orderId); const payment = this.getSbpPayment(input.orderId);
+      const charge = this.db.prepare('SELECT * FROM sbp_charges WHERE payment_id=?').get(input.paymentId) as { order_id: string; user_id: string; rub_kopecks: number; test: number } | undefined;
+      if (!order || order.paymentMethod !== 'sbp' || !payment || !charge || charge.order_id !== order.id || payment.paymentId !== input.paymentId || input.currency !== 'RUB' ||
+        typeof input.test !== 'boolean' || input.test !== order.sbpTest || input.test !== payment.test || Number(input.test) !== charge.test ||
+        !Number.isSafeInteger(input.rubKopecks) || input.rubKopecks < 1 || input.rubKopecks > charge.rub_kopecks) fail('SBP_REFUND_MISMATCH', 409);
+      this.db.prepare('INSERT OR IGNORE INTO sbp_payment_reviews(payment_id,order_id,rub_kopecks,created_at) VALUES (?,?,?,?)').run(input.paymentId, order.id, input.rubKopecks, this.now());
+      this.db.prepare("UPDATE orders SET status='review' WHERE id=?").run(order.id);
+      if (order.status !== 'review') {
+        if (input.test) this.db.prepare('UPDATE subscriptions SET review_required=1,version=version+1 WHERE user_id=?').run(charge.user_id);
+        else this.queueSuspension(charge.user_id);
+        const inviter = this.db.prepare('SELECT inviter_id FROM referral_rewards WHERE order_id=?').get(order.id) as { inviter_id: string } | undefined;
+        if (inviter) this.queueSuspension(inviter.inviter_id);
+      }
+      return { userId: charge.user_id, credited: false, reviewRequired: true };
+    });
+  }
+
   confirmDemoOrder(userId: string, orderId: string) {
     return this.transaction(() => {
       const user = this.getUser(userId); const order = this.getOrder(userId, orderId);
-      if (!user?.isDemo || order.mode !== 'demo') fail('DEMO_REQUIRED', 403);
+      if (!user?.isDemo || order.paymentMethod !== 'stars' || order.mode !== 'demo') fail('DEMO_REQUIRED', 403);
       if (order.status === 'paid') return { credited: false, userId, rewardGranted: false as const };
       if (order.status !== 'pending') fail('ORDER_NOT_PAYABLE', 409);
       this.grant(userId, { days: order.days, reference: `demo:${order.id}`, reason: 'demo', planId: order.planId, deviceLimit: order.deviceLimit, trafficLimitBytes: order.trafficLimitBytes });

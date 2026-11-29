@@ -56,7 +56,7 @@ export class StarsPayments {
   async createInvoice(userId: string, orderId: string): Promise<string> {
     if (!this.enabled) throw new StoreError('STARS_NOT_CONFIGURED', 503);
     const user = this.store.getUser(userId); const order = this.store.getOrder(userId, orderId);
-    if (!user || user.isDemo || !user.telegramId || order.mode !== 'live') throw new StoreError('LIVE_TELEGRAM_USER_REQUIRED', 403);
+    if (!user || user.isDemo || !user.telegramId || order.mode !== 'live' || order.paymentMethod !== 'stars') throw new StoreError('LIVE_TELEGRAM_USER_REQUIRED', 403);
     if (!['pending', 'authorized'].includes(order.status) || Date.parse(order.createdAt) + ORDER_TTL <= this.now()) throw new StoreError('ORDER_NOT_PAYABLE', 409);
     if (order.invoiceUrl) return order.invoiceUrl;
     const existing = this.creating.get(order.id); if (existing) return existing;

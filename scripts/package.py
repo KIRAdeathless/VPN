@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 from zipfile import ZipFile, ZIP_DEFLATED
 
-TOP = {'README.md', 'DEPLOYMENT.md', 'STATUS.json', 'Dockerfile', 'compose.yaml',
+TOP = {'README.md', 'DEPLOYMENT.md', 'SBP.md', 'STATUS.json', 'Dockerfile', 'compose.yaml',
        '.dockerignore', '.gitignore', '.env.example', 'index.html', 'package.json',
        'package-lock.json', 'tsconfig.app.json', 'tsconfig.server.json', 'vite.config.ts'}
 SUFFIXES = {'web': {'.ts', '.tsx', '.css', '.svg'}, 'server': {'.ts'}, 'test': {'.ts'},
@@ -14,7 +14,7 @@ SUFFIXES = {'web': {'.ts', '.tsx', '.css', '.svg'}, 'server': {'.ts'}, 'test': {
 FORBIDDEN = {'node_modules', '.git', 'data', 'dist', 'out', 'secrets', 'backups', '__pycache__'}
 SECRETS = [re.compile(rb'-----BEGIN (?:[A-Z ]* )?PRIVATE KEY-----'),
            re.compile(rb'\b[0-9]{6,12}:[A-Za-z0-9_-]{30,}\b'),
-           re.compile(rb'(?m)^[ \t]*(?:BOT_TOKEN|REMNAWAVE_TOKEN|APP_SECRET)[ \t]*=[ \t]*[\'"]?[A-Za-z0-9][^\r\n]{12,}')]
+           re.compile(rb'(?m)^[ \t]*(?:BOT_TOKEN|REMNAWAVE_TOKEN|APP_SECRET|YOOKASSA_SECRET_KEY|YOOKASSA_WEBHOOK_SECRET)[ \t]*=[ \t]*[\'"]?[A-Za-z0-9][^\r\n]{12,}')]
 
 
 def sources(root):
